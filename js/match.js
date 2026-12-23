@@ -8,7 +8,8 @@ import * as THREE from '../lib/three.module.min.js';
 import { GOAL_W, GOAL_H, POST_R, BALL_R, SPOT_Z } from './stadium.js';
 import * as pose from './player.js';
 import * as rules from './shootout.js';
-import { KICKER_NUMBERS } from './teams.js';
+import { keeperKit } from './kits.js';
+import { say } from './commentary.js';
 import { LEVELS } from './controllers.js';
 import { sounds } from './sound.js';
 
@@ -25,12 +26,32 @@ const clamp = (x, a = 0, b = 1) => Math.min(Math.max(x, a), b);
 const mix = (a, b, t) => a + (b - a) * t;
 
 export class Match {
-  // options: teams [mine, other], controllers [mine, other], level, shootout, onKick, onEnd, ui
+  // options: teams [mine, other], squads [mine, other], controllers [mine, other], level, shootout, toss, onKick, onEnd, ui
   constructor(world, options) {
     Object.assign(this, world, options);     // world = { stadium, kicker, keeper, camera, ui }
     this.time = 0; this.over = false;
-    this.setup(true);
+    this.ball = this.stadium.ball;
+    if (this.toss) this.startToss(); else this.setup(true);
   }
+
+  // ---------- THE CAPTAINS MEET FOR THE COIN TOSS ----------
+  startToss() {
+    this.phase = 'toss'; this.t = 0; this.side = 0;
+    const [a, b] = this.captains = this.squads.map((s) => s.find((p) => p.captain) || s[1]);
+    this.kicker.dress(this.teams[0], { ...a, short: this.teams[0].short }, false);
+    this.keeper.dress(this.teams[1], { ...b, short: this.teams[1].short }, false);
+    this.kicker.root.position.set(0.52, 0, SPOT_Z); this.keeper.root.position.set(-0.52, 0, SPOT_Z);
+    this.kicker.root.rotation.y = this.keeper.root.rotation.y = Math.PI;
+    this.ball.position.set(0, -5, SPOT_Z); this.stadium.ring.visible = false;
+    this.camera.cut('toss', V(0, 0, SPOT_Z));
+    this.ui.score(this); this.ui.toss(this);
+    say('toss', { team: this.teams[0].name, other: this.teams[1].name, player: a.name, rival: b.name });
+  }
+
+  // The player says heads or tails. Returns the side of the coin and who won.
+  flipCoin(call) { const coin = Math.random() < 0.5 ? 'heads' : 'tails'; return { coin, won: coin === call, otherFirst: Math.random() < 0.6 }; }
+
+  begin(first) { this.shootout.first = first; this.setup(true); }
 
   // ---------- START OF A KICK ----------
   setup(first) {
@@ -39,12 +60,13 @@ export class Match {
     this.kickCtl = this.controllers[this.side];
     this.keepCtl = this.controllers[1 - this.side];
     const n = s.kicks[this.side].length;
-    this.number = KICKER_NUMBERS[n % KICKER_NUMBERS.length];
-    const seed = (team) => team.id.charCodeAt(0) * 3 + team.id.charCodeAt(1) * 5 + team.id.charCodeAt(2);
-    this.kicker.dress(this.teams[this.side], this.number, seed(this.teams[this.side]) + n * 3, false);
-    this.keeper.dress(this.teams[1 - this.side], 1, seed(this.teams[1 - this.side]) + 1, true);
+    const mine = this.teams[this.side]; const other = this.teams[1 - this.side];
+    this.who = this.squads[this.side][(n % 11 + 1) % 11];          // 1, 2, 3 ... 10 and the goalkeeper last
+    this.goalie = this.squads[1 - this.side][0];
+    this.kicker.dress(mine, { ...this.who, short: mine.short }, false);
+    this.keeper.dress(keeperKit(other, mine), { ...this.goalie, short: other.short }, true);
+    this.camera.skill = this.who.skill;
 
-    this.ball = this.stadium.ball;
     this.ball.position.set(0, BALL_R, SPOT_Z);
     this.vel = V(0, 0, 0); this.fly = 0; this.free = false; this.held = false;
     this.shot = null; this.dive = null; this.result = null; this.touched = false; this.hitPost = false; this.inNet = false;
@@ -54,7 +76,7 @@ export class Match {
     this.keeper.root.position.set(0, 0, KEEPER_Z); this.keeper.root.rotation.y = 0;
 
     this.ui.score(this);
-    this.go(first || n === 0 ? 'intro' : 'ready');
+    this.go(first || n === 0 || this.who.captain ? 'intro' : 'ready');
   }
 
   facing(from, to) { return Math.atan2(to.x - from.x, to.z - from.z); }
@@ -64,11 +86,12 @@ export class Match {
     const me = this.teams[this.side];
     if (phase === 'intro') {
       this.camera.cut('face', this.kicker.root.position);
-      this.ui.banner(`${me.name}  No. ${this.number}`, 'to take the penalty');
+      this.ui.banner(this.who, me);
+      say('walk', { player: this.who.name, team: me.name, number: this.who.number, captain: this.who.captain });
     }
     if (phase === 'ready') {
       this.camera.cut('kick');
-      this.ui.banner('');
+      this.ui.banner(this.who, me, true);
       sounds.whistle();
       if (this.kickCtl.isHuman) this.ui.hint('Swipe from the ball to the goal');
       else if (this.keepCtl.isHuman) this.ui.hint('Swipe to dive when he kicks');
@@ -226,6 +249,9 @@ export class Match {
   }
 
   // ---------- RESULT ----------
+  // for the list of scorers
+  scored(side, who) { if (this.onGoal) this.onGoal(side, who); }
+
   finish(result) {
     if (this.result) return;
     this.result = result; this.flightAge = this.t;
@@ -233,6 +259,8 @@ export class Match {
     this.keepCtl.stop(); this.ui.hint('');
     rules.addKick(this.shootout, goal);
     this.onKick(this.shootout);
+    if (goal) this.scored(this.side, this.who);
+    say(result === 'missed' ? (this.ball.position.y > GOAL_H ? 'over' : 'wide') : result, { player: this.who.name, team: this.teams[this.side].name, other: this.teams[1 - this.side].name, keeper: this.goalie.name, captain: this.who.captain, score: [rules.goals(this.shootout, 0), rules.goals(this.shootout, 1)] });
     const words = { goal: 'GOAL!', saved: 'SAVED!', missed: this.ball.position.y > GOAL_H ? 'OVER THE BAR' : 'WIDE', post: 'OFF THE POST' };
     this.ui.shout(words[result], goal === mine);
     this.ui.score(this);
@@ -257,7 +285,7 @@ export class Match {
       const w = rules.winner(this.shootout);
       if (w === -1) {
         const s = this.shootout;
-        if (rules.isSuddenDeath(s) && s.kicks[0].length === s.kicks[1].length) this.ui.note('Sudden death');
+        if (rules.isSuddenDeath(s) && s.kicks[0].length === s.kicks[1].length) { this.ui.note('Sudden death'); say('sudden', {}); }
         this.setup(false);
       } else { this.over = true; sounds.whistle(3); this.onEnd(w, this.shootout); }
     }
@@ -274,6 +302,7 @@ export class Match {
   // ---------- PLAYERS ----------
   moveKicker() {
     const k = this.kicker; const P = this.phase;
+    if (P === 'toss') { k.setPose(pose.waitPose(this.time)); return; }
     const turn = this.facing(START, STRIKE);
     if (P === 'intro') { k.root.rotation.y = Math.PI; k.setPose(pose.waitPose(this.time)); return; }
     if (P === 'ready') { k.root.rotation.y = turn; k.setPose(pose.waitPose(this.time)); return; }
@@ -296,6 +325,7 @@ export class Match {
 
   moveKeeper() {
     const g = this.keeper;
+    if (this.phase === 'toss') { g.setPose(pose.idlePose(this.time + 1)); return; }
     if (this.dive && this.time >= this.dive.at) {
       const t = this.time - this.dive.at;
       // A good keeper times his jump: his hands arrive together with the ball.

@@ -11,6 +11,8 @@ import { BALL_R, SPOT_Z } from './stadium.js';
 const SHOTS = {
   kick: () => ({ from: [0, 2.75, 20.2], to: [0, 1.95, 0], wide: 4.3, high: 6.6, far: 20.2 }),
   face: (p) => ({ from: [p.x + 0.7, 1.35, p.z - 4.6], to: [p.x, 1.08, p.z], wide: 0.85, high: 1.25, far: 4.6 }),
+  toss: (p) => ({ from: [p.x + 0.25, 1.5, p.z - 4.4], to: [p.x, 1.02, p.z], wide: 1.12, high: 1.45, far: 4.4 }),
+  kit: (p) => ({ from: [p.x + 0.5, 1.4, p.z - 4.4], to: [p.x, 0.15, p.z], wide: 0.7, high: 1.95, far: 4.4 }),
   hero: (p) => ({ from: [p.x - 0.6, 1.4, p.z + 5], to: [p.x, 0.95, p.z], wide: 1.1, high: 1.3, far: 5 }),
   menu: (p, shape) => ({ from: [p.x + 0.5, 1.15, p.z - 4.6], to: [p.x + 0.02, shape > 0.5 ? 0.26 : 0.52, p.z], wide: 0.8, high: shape > 0.5 ? 2.35 : 1.8, far: 4.6 }),
   end: (p) => ({ from: [p.x + 0.5, 1.4, p.z - 4.6], to: [p.x + 0.02, 1.75, p.z], wide: 0.8, high: 1.7, far: 4.6 }),
@@ -77,7 +79,7 @@ export class CameraMan {
     const p = this.toGoal(ball.x + dx, ball.y + dy);
     const speed = s.length / this.area.clientHeight / (s.time / 1000);          // screen heights per second
     const power = Math.min(Math.max((speed - 0.5) / 3.0, 0), 1);
-    const wild = Math.max(0, power - 0.8) * 2.2;          // very hard shots are less exact
+    const wild = Math.max(0, power - 0.8) * 2.2 + Math.max(0, 92 - (this.skill || 80)) * 0.006;          // very hard shots are less exact
     return {
       x: Math.min(Math.max(p.x + (Math.random() - 0.5) * (0.12 + wild), -9), 9),
       y: Math.min(Math.max(p.y + (Math.random() - 0.4) * wild, BALL_R + 0.03), 6),

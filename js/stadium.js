@@ -26,19 +26,26 @@ function picture(w, h, draw) {
 }
 
 export function buildStadium(scene) {
-  const matt = (options) => new THREE.MeshStandardMaterial({ roughness: 1, ...options });
+  const matt = (options) => new THREE.MeshStandardMaterial({ roughness: 1, envMapIntensity: 0.25, ...options });
 
   // ---------- SKY ----------
-  scene.background = picture(4, 256, (c, w, h) => {
+  const sky = (a, b, d) => picture(4, 256, (c, w, h) => {
     const g = c.createLinearGradient(0, 0, 0, h);
-    g.addColorStop(0, '#2f7fd8'); g.addColorStop(0.6, '#9fd3f5'); g.addColorStop(1, '#e8f6ff');
+    g.addColorStop(0, a); g.addColorStop(0.6, b); g.addColorStop(1, d);
     c.fillStyle = g; c.fillRect(0, 0, w, h);
   });
+  const TIMES = {
+    //        sky picture                              fog        sun colour, power   sky light power  fill   crowd light
+    day: { sky: sky('#2f7fd8', '#9fd3f5', '#e8f6ff'), fog: '#cfe8f7', sun: ['#fff1d8', 3.0], soft: ['#eaf4ff', '#5d8a4c', 1.0], fill: 0.9, crowd: 0.3, env: 0.75, people: '#ffffff', wall: '#1f3a9c', grass: '#eef2e4' },
+    evening: { sky: sky('#27336b', '#d9704a', '#ffc980'), fog: '#e8a878', sun: ['#ffc58a', 3.1], soft: ['#ffd9c0', '#4f6a3e', 0.85], fill: 0.8, crowd: 0.12, env: 0.6, people: '#e8c0b0', wall: '#3a2c6e', grass: '#e6d6b8' },
+    night: { sky: sky('#050a22', '#0c1740', '#1b2c66'), fog: '#101c48', sun: ['#f3f7ff', 3.1], soft: ['#cfdcff', '#3c5a38', 0.55], fill: 1.7, crowd: 0.02, env: 0.5, people: '#5d688f', wall: '#0b1338', grass: '#aebda6' },
+  };
   scene.fog = new THREE.Fog('#cfe8f7', 45, 130);
 
   // ---------- LIGHT ----------
-  scene.add(new THREE.HemisphereLight('#eaf4ff', '#5d8a4c', 1.75));
-  const sun = new THREE.DirectionalLight('#fff3dc', 2.5);
+  const soft = new THREE.HemisphereLight('#eaf4ff', '#5d8a4c', 1);
+  scene.add(soft);
+  const sun = new THREE.DirectionalLight('#fff3dc', 3);
   sun.position.set(-9, 15, 17);
   sun.target.position.set(0, 0, 6);
   sun.castShadow = true;
@@ -161,7 +168,7 @@ export function buildStadium(scene) {
       }
     }
   });
-  const crowds = [];
+  const crowds = []; const walls = [];
   const stand = (width, x, z, turn, seed) => {
     const group = new THREE.Group();
     const tex = people(seed); tex.wrapS = THREE.RepeatWrapping; tex.repeat.set(width / 22, 1);
@@ -173,7 +180,7 @@ export function buildStadium(scene) {
     back.position.set(0, 13.6, -7.2);
     const roof = new THREE.Mesh(new THREE.BoxGeometry(width, 0.35, 8.5), new THREE.MeshBasicMaterial({ color: '#dfe7f7' }));
     roof.position.set(0, 16.2, -3.6); roof.rotation.x = 0.1;
-    group.add(seats, wall, back, roof);
+    group.add(seats, wall, back, roof); walls.push(back);
     group.position.set(x, 0, z); group.rotation.y = turn;
     scene.add(group);
     crowds.push({ mesh: seats, y: 6.5, phase: seed });
@@ -204,12 +211,38 @@ export function buildStadium(scene) {
   const ring = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.42, 32), new THREE.MeshBasicMaterial({ color: '#ffd21f', transparent: true, opacity: 0.95, depthTest: false }));
   ring.visible = false; ring.renderOrder = 5; scene.add(ring);
 
+  // ---------- FLOODLIGHTS (shine in the evening and at night) ----------
+  const glow = picture(128, 128, (c) => { const g = c.createRadialGradient(64, 64, 2, 64, 64, 64); g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.18, 'rgba(240,246,255,.75)'); g.addColorStop(1, 'rgba(200,220,255,0)'); c.fillStyle = g; c.fillRect(0, 0, 128, 128); });
+  const lamps = [];
+  for (const [x, z] of [[-13, -10.6], [13, -10.6], [-4.5, -10.6], [4.5, -10.6], [-14, 40], [14, 40]]) {
+    const lamp = new THREE.Sprite(new THREE.SpriteMaterial({ map: glow, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, toneMapped: false }));
+    lamp.position.set(x, 13.2, z); lamp.scale.setScalar(6.5); lamp.visible = false; scene.add(lamp); lamps.push(lamp);
+  }
+
+  // ---------- CONFETTI for the champion ----------
+  const PIECES = 220; const paper = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.055, 0.09), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, toneMapped: false }), PIECES);
+  paper.visible = false; paper.frustumCulled = false; scene.add(paper);
+  const bits = Array.from({ length: PIECES }, () => ({ x: (Math.random() - 0.5) * 5, y: Math.random() * 5, z: (Math.random() - 0.5) * 4, s: 0.6 + Math.random() * 0.7, r: Math.random() * 6 }));
+  bits.forEach((b, i) => paper.setColorAt(i, new THREE.Color(['#ffd21f', '#e8453c', '#ffffff', '#2f6fe0', '#35d46a', '#ff8a3c'][i % 6])));
+  const dummy = new THREE.Object3D(); const partyAt = P(0, 0, 0);
+
   let excitement = 0; let time = 0;
   const moved = P(0, 0, 0);
 
   return {
     ball, sun, ring,
     setShadows(on) { sun.castShadow = on; },
+    // 'day', 'evening' or 'night'
+    setTime(name) {
+      const t = TIMES[name]; scene.background = t.sky; scene.fog.color.set(t.fog);
+      sun.color.set(t.sun[0]); sun.intensity = t.sun[1]; soft.color.set(t.soft[0]); soft.groundColor.set(t.soft[1]); soft.intensity = t.soft[2];
+      fill.intensity = t.fill; scene.environmentIntensity = t.env;
+      for (const c of crowds) { c.mesh.material.emissiveIntensity = t.crowd; c.mesh.material.color.set(t.people); }
+      for (const w of walls) w.material.color.set(t.wall);
+      ground.material.color.set(t.grass);
+      for (const l of lamps) { l.visible = name !== 'day'; l.material.opacity = name === 'night' ? 1 : 0.6; }
+    },
+    confetti(on, at) { paper.visible = on; if (at) partyAt.copy(at); },
     cheer() { excitement = 1; },
     // The ball hits the net: push the net out at this point
     hitNet(point, speed) { hit.at.copy(point); hit.push.copy(speed).multiplyScalar(0.035).clampLength(0.15, 0.75); hit.age = 0; },
@@ -217,6 +250,13 @@ export function buildStadium(scene) {
       time += dt;
       excitement = Math.max(0, excitement - dt * 0.35);
       for (const c of crowds) c.mesh.position.y = c.y + Math.abs(Math.sin(time * 7 + c.phase)) * 0.22 * excitement;
+      if (paper.visible) {
+        bits.forEach((b, i) => {
+          b.y -= dt * b.s; b.r += dt * 5 * b.s; if (b.y < 0) b.y = 4.6;
+          dummy.position.set(partyAt.x + b.x + Math.sin(b.r) * 0.12, b.y, partyAt.z + b.z); dummy.rotation.set(b.r, b.r * 0.7, b.r * 0.3); dummy.updateMatrix(); paper.setMatrixAt(i, dummy.matrix);
+        });
+        paper.instanceMatrix.needsUpdate = true;
+      }
       if (hit.age < 1.6) {
         hit.age += dt;
         const k = hit.age >= 1.6 ? 0 : Math.sin(Math.min(hit.age / 0.09, 1) * Math.PI / 2) * Math.exp(-hit.age * 3.2) * Math.cos(hit.age * 9);

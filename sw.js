@@ -4,13 +4,18 @@
 // With internet it always takes the newest files.
 // If you add a new file to the game, add its name to this list.
 // =====================================================
-const CACHE = 'druk-penalty-1';
+const CACHE = 'druk-penalty-2';
 const FILES = [
-  './', 'index.html', 'about.html', 'style.css', 'manifest.webmanifest', 'models/player.glb',
-  'lib/three.module.min.js', 'lib/GLTFLoader.js', 'lib/BufferGeometryUtils.js',
-  'js/main.js', 'js/teams.js', 'js/shootout.js', 'js/tournament.js', 'js/storage.js', 'js/sound.js',
-  'js/stadium.js', 'js/player.js', 'js/input.js', 'js/controllers.js', 'js/match.js', 'js/camera.js', 'js/ui.js',
-  'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
+  './', 'index.html', 'about.html', 'style.css', 'manifest.webmanifest',
+  'models/player.glb', 'audio/chant1.mp3', 'audio/chant2.mp3', 'audio/crowd.mp3', 'audio/goal.mp3',
+  'audio/kick.mp3', 'audio/music.mp3', 'audio/net.mp3', 'audio/ooh.mp3', 'audio/post.mp3',
+  'audio/save.mp3', 'audio/whistle.mp3', 'audio/whistle3.mp3', 'icons/icon-180.png', 'icons/icon-192.png',
+  'icons/icon-512.png', 'icons/icon-mask-512.png', 'js/camera.js', 'js/commentary.js', 'js/competitions.js',
+  'js/controllers.js', 'js/input.js', 'js/kits.js', 'js/main.js', 'js/match.js',
+  'js/player.js', 'js/random.js', 'js/shootout.js', 'js/sound.js', 'js/stadium.js',
+  'js/storage.js', 'js/teams.js', 'js/ui.js', 'lib/BufferGeometryUtils.js', 'lib/GLTFLoader.js',
+  'lib/three.module.min.js', 'textures/cloth.jpg', 'textures/face.jpg', 'textures/face_bump.jpg', 'textures/hair.png',
+  'textures/hairmask.png', 'textures/scalp.jpg',
 ];
 
 self.addEventListener('install', (e) => {

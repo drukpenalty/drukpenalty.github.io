@@ -8,6 +8,8 @@
 
 import * as THREE from '../lib/three.module.min.js';
 import { GLTFLoader } from '../lib/GLTFLoader.js';
+import { paintShirt } from './kits.js';
+import { chance } from './random.js';
 
 const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
 const clamp = (x, a = 0, b = 1) => Math.min(Math.max(x, a), b);
@@ -15,9 +17,26 @@ const mix = (a, b, t) => a + (b - a) * t;
 const smooth = (x) => { const t = clamp(x); return t * t * (3 - 2 * t); };
 const easeOut = (x) => 1 - (1 - clamp(x)) ** 2.2;
 
-const SKIN = ['#f0c3a0', '#dca57d', '#c68a62', '#a86d48', '#7f4e33', '#5b3725'];
-const HAIR = ['#17110d', '#17110d', '#2b1b12', '#4a2f1c', '#7a5230'];
-const HAIR_STYLES = ['hairShort', 'hairShort', 'hairBuzz', 'hairBig'];
+// ---------- LOOKS ----------
+// Every player has a number "look". It chooses his face, skin, hair, beard, boots and height.
+const HEADS = 5;
+const SKIN = ['#e2ad89', '#dba47e', '#cd9067', '#b67a52', '#94603f', '#75472e', '#573322'];
+const HAIR = ['#15100d', '#1b1410', '#2a1b12', '#40291a', '#6b4526', '#a67c48'];
+
+
+function lookOf({ seed, tone: range, faces, mix }) {
+  const r = (n) => chance(seed, n); const pick = (list, n) => list[Math.floor(r(n) * list.length)];
+  const other = r(8) < mix;                             // teams with players from many places
+  const tone = other ? Math.floor(r(1) * SKIN.length) : range[0] + Math.floor(r(1) * (range[1] - range[0] + 1));
+  const head = other ? (tone >= 4 ? pick([1, 1, 4], 2) : tone <= 1 ? pick([2, 4], 2) : pick([0, 2, 4], 2)) : pick(faces, 2);
+  return {
+    skin: SKIN[tone], head,
+    hair: tone >= 2 || head === 3 || head === 1 ? HAIR[Math.floor(r(3) * 3)] : HAIR[Math.floor(r(3) * HAIR.length)],
+    style: tone >= 4 ? pick(['buzz', 'fade', 'curly', 'afro', 'buzz', 'bald', 'fade'], 4) : pick(['short', 'fade', 'short', 'curly', 'long', 'buzz', 'fade'], 4),
+    beard: pick(['none', 'none', 'stubble', 'full', 'goatee', 'stubble'], 5),
+    boots: Math.floor(r(6) * 6), size: Math.floor(r(7) * 5),
+  };
+}
 
 // ---------- POSES ----------
 // A pose is a list of positions (metres) and turns (radians):
@@ -212,10 +231,68 @@ function limbTurn(restDir, restPole, dir, pole) {
   return basis(dir, pole).multiply(basis(restDir, restPole).invert());
 }
 
+// ---------- LOADING ----------
+const picture = (name) => new Promise((ok, bad) => {
+  const i = new Image(); i.onload = () => ok(i); i.onerror = () => bad(new Error(`textures/${name} is missing`)); i.src = `textures/${name}`;
+});
+let art = null;                                     // skin, beard, hair and cloth pictures, shared by all players
+
 export async function loadPlayerFile() {
-  const answer = await fetch('models/player.glb');
-  if (!answer.ok) throw new Error('models/player.glb is missing');
-  return answer.arrayBuffer();
+  const file = fetch('models/player.glb').then((a) => { if (!a.ok) throw new Error('models/player.glb is missing'); return a.arrayBuffer(); });
+  const [face, bump, mask, scalp, cloth, hair] = await Promise.all(['face.jpg', 'face_bump.jpg', 'hairmask.png', 'scalp.jpg', 'cloth.jpg', 'hair.png'].map(picture));
+  const texture = (img, colour) => { const t = new THREE.Texture(img); t.flipY = false; t.needsUpdate = true; t.anisotropy = 4; if (colour) t.colorSpace = THREE.SRGBColorSpace; return t; };
+  const pixels = (img, size) => { const c = document.createElement('canvas'); c.width = c.height = size; const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(img, 0, 0, size, size); return x.getImageData(0, 0, size, size).data; };
+  const strands = texture(hair); strands.wrapS = strands.wrapT = THREE.RepeatWrapping;
+  art = { face: pixels(face, 512), faceBig: face, mask: pixels(mask, 512), scalp: pixels(scalp, 512), bump: texture(bump), cloth: texture(cloth), strands };
+  return file;
+}
+
+const rgb = (hex) => { const n = parseInt(hex.slice(1), 16); return [n >> 16, (n >> 8) & 255, n & 255]; };
+
+// ---------- HAIR ----------
+// Hair is made of thin layers above the head. The outer layers have fewer strands, so it looks soft.
+const HAIR_SHAPES = {
+  buzz:  { layers: 3, height: () => 0.007, tile: 9, wave: 0 },
+  short: { layers: 7, height: (e, t, f) => e * (0.012 + 0.020 * t + 0.008 * f * t), tile: 6, wave: 0.004 },
+  fade:  { layers: 8, height: (e, t, f) => e * (0.005 + 0.036 * t * t + 0.012 * f * t), tile: 5.5, wave: 0.006 },
+  curly: { layers: 8, height: (e, t) => e * (0.022 + 0.026 * t), tile: 3.2, wave: 0.010 },
+  afro:  { layers: 9, height: (e, t) => e * (0.044 + 0.022 * t), tile: 3.6, wave: 0.012 },
+  long:  { layers: 7, height: (e, t, f) => e * (0.024 + 0.014 * t - 0.006 * f), tile: 3.4, wave: 0.008, low: true },
+};
+
+function growHair(scalp, shape, headBone, layersMax) {
+  const p = scalp.attributes.position; const n = scalp.attributes.normal; const c = scalp.attributes.color; const ix = scalp.index;
+  const L = Math.min(shape.layers, layersMax); const count = p.count;
+  const pos = new Float32Array(count * L * 3); const nor = new Float32Array(count * L * 3); const uv = new Float32Array(count * L * 2);
+  const col = new Float32Array(count * L * 4); const joints = new Uint8Array(count * L * 4); const weights = new Float32Array(count * L * 4);
+  const index = new Uint32Array(ix.count * L);
+  let cx = 0; let cy = 0; let cz = 0;
+  for (let i = 0; i < count; i++) { cx += p.getX(i); cy += p.getY(i); cz += p.getZ(i); }
+  cx /= count; cy = cy / count - 0.03; cz /= count;
+  for (let l = 0; l < L; l++) {
+    const k = (l + 0.35) / L;
+    for (let i = 0; i < count; i++) {
+      const j = l * count + i; const x = p.getX(i); const y = p.getY(i); const z = p.getZ(i);
+      const edge = c.getX(i); const top = c.getY(i); const front = c.getZ(i);
+      const w = Math.sin(x * 95 + z * 40) * Math.sin(z * 80 - y * 60) * shape.wave;
+      const h = Math.max(shape.height(edge, top, front) + w * edge, 0.002) * k;
+      const drop = shape.low ? h * 0.35 : -h * 0.15 * top;
+      pos[j * 3] = x + n.getX(i) * h; pos[j * 3 + 1] = y + n.getY(i) * h - drop; pos[j * 3 + 2] = z + n.getZ(i) * h - (shape.low ? 0 : h * 0.25 * top * front);
+      nor[j * 3] = n.getX(i); nor[j * 3 + 1] = n.getY(i); nor[j * 3 + 2] = n.getZ(i);
+      const dx = x - cx; const dy = y - cy; const dz = z - cz; const flat = Math.hypot(dx, dz) || 1e-6; const polar = Math.atan2(flat, dy) / Math.PI;
+      uv[j * 2] = polar * dx / flat * shape.tile; uv[j * 2 + 1] = polar * dz / flat * shape.tile * 0.8;
+      const light = 0.42 + 0.58 * k;
+      col[j * 4] = col[j * 4 + 1] = col[j * 4 + 2] = light;
+      col[j * 4 + 3] = (1.75 - 1.18 * k) * Math.min(1, edge * 1.6 + 0.1);
+      joints[j * 4] = headBone; weights[j * 4] = 1;
+    }
+    for (let i = 0; i < ix.count; i++) index[l * ix.count + i] = ix.getX(i) + l * count;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(nor, 3)); g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  g.setAttribute('color', new THREE.BufferAttribute(col, 4)); g.setAttribute('skinIndex', new THREE.BufferAttribute(joints, 4)); g.setAttribute('skinWeight', new THREE.BufferAttribute(weights, 4));
+  g.setIndex(new THREE.BufferAttribute(index, 1));
+  return g;
 }
 
 export class Player {
@@ -227,18 +304,24 @@ export class Player {
   constructor(model) {
     this.root = new THREE.Group();            // move and turn this to place the player
     this.root.add(model);
-    this.bones = {}; this.parts = {};
+    this.bones = {}; this.parts = {}; this.detail = 2;
     model.traverse((o) => {
       if (o.isBone) this.bones[o.name] = o;
       if (o.isMesh) {
         this.parts[o.name] = o;
-        o.castShadow = !['eyes', 'arms', 'knees'].includes(o.name);
+        o.castShadow = !/^(eyes|arms|knees|trim|armband|scalp)/.test(o.name);
         o.frustumCulled = false;
-        const cloth = ['shirt', 'shorts', 'sleeves', 'socks'].includes(o.name);
+        const cloth = /^(shirt|shorts|sleeves|socks|trim|armband)/.test(o.name);
         o.material = new THREE.MeshStandardMaterial({
-          roughness: cloth || o.name.startsWith('hair') ? 0.92 : 0.65, vertexColors: !!o.geometry.attributes.color,
+          roughness: cloth ? 0.82 : 0.56, vertexColors: true, envMapIntensity: cloth ? 0.55 : 0.7,
           side: cloth || o.name === 'boots' ? THREE.DoubleSide : THREE.FrontSide,
         });
+        if (o.name === 'shirt') { o.material.normalMap = art.cloth; o.material.normalScale.set(0.9, 0.9); }
+        if (o.name === 'shorts') { o.material.normalMap = art.cloth; o.material.normalScale.set(0.6, 0.6); }
+        if (o.name.startsWith('skinHead')) { o.material.normalMap = art.bump; o.material.normalScale.set(0.55, 0.55); o.material.roughness = 0.52; }
+        if (o.name.startsWith('eyes')) { o.material.roughness = 0.08; o.material.envMapIntensity = 1.3; }
+        if (o.name === 'boots') { o.material.roughness = 0.32; o.material.envMapIntensity = 1; }
+        if (o.name === 'gloves') o.material.roughness = 0.7;
       }
     });
     // Where every bone is when the player stands straight (needed for the arms and legs)
@@ -248,56 +331,92 @@ export class Player {
     this.offset = {};
     for (const n in this.bones) this.offset[n] = this.bones[n].position.clone();
 
-    this.canvas = document.createElement('canvas');
-    this.canvas.width = 1024; this.canvas.height = 512;
-    this.texture = new THREE.CanvasTexture(this.canvas);
-    this.texture.flipY = false; this.texture.colorSpace = THREE.SRGBColorSpace; this.texture.anisotropy = 4;
+    const canvasPicture = (w, h) => {
+      const c = document.createElement('canvas'); c.width = w; c.height = h;
+      const t = new THREE.CanvasTexture(c); t.flipY = false; t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
+      return [c, t];
+    };
+    [this.canvas, this.texture] = canvasPicture(2048, 1024);
+    [this.faceCanvas, this.faceTexture] = canvasPicture(1024, 1024);
+    [this.bandCanvas, this.bandTexture] = canvasPicture(256, 96);
     this.parts.shirt.material.map = this.texture;
+    this.parts.armband.material.map = this.bandTexture;
+    for (let i = 0; i < HEADS; i++) this.parts[`skinHead${i}`].material.map = this.faceTexture;
+
+    // the hair hangs on the head
+    this.hair = new THREE.SkinnedMesh(new THREE.BufferGeometry(), new THREE.MeshStandardMaterial({ map: art.strands, vertexColors: true, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.62, envMapIntensity: 0.5 }));
+    this.hair.frustumCulled = false; this.hair.castShadow = true; this.hair.visible = false;
+    const like = this.parts.scalp0;
+    like.parent.add(this.hair); this.hair.bind(like.skeleton, like.bindMatrix);
+    this.headIndex = like.skeleton.bones.indexOf(this.bones.head);
+    this.grown = {};
     this.setPose(STAND);
   }
 
-  // Put on a kit. look = any number: it chooses the skin, hair and size
-  dress(team, number, look, isKeeper) {
-    const kit = isKeeper ? keeperKit(team) : team;
-    this.paintShirt(kit, number);
+  // Put on a kit.   who = { name, number, look, captain }   kit comes from kits.js
+  dress(kit, who, isKeeper) {
+    const look = lookOf(who.look);
+    paintShirt(this.canvas, kit, who); this.texture.needsUpdate = true;
     const set = (name, colour) => this.parts[name].material.color.set(colour);
-    const skin = SKIN[(look * 7 + 3) % SKIN.length];
-    for (const p of ['skinHead', 'arms', 'hands', 'knees']) set(p, skin);
-    set('eyes', '#ffffff');
-    set('shorts', kit.shorts); set('socks', kit.socks); set('sleeves', kit.shirt);
-    set('boots', ['#1d1d1f', '#f2f2f2', '#ff5a1f', '#2dd4c4'][look % 4]);
+    const skin = rgb(look.skin); const hair = rgb(look.hair);
+    this.paintFace(skin, hair, look);
+    // arms, hands and knees: same colour as the face picture
+    const body = `rgb(${skin.map((x) => Math.round(x)).join(',')})`;
+    for (const p of ['arms', 'hands', 'knees']) set(p, body);
+    set('shirt', '#ffffff'); set('shorts', kit.shorts); set('socks', kit.socks); set('sleeves', kit.shirt); set('trim', kit.trim);
+    set('boots', ['#3a3a3e', '#f4f4f4', '#ff6a1f', '#37e0cc', '#e8ff3a', '#ff3d7f'][look.boots]);
+    this.parts.boots.material.color.multiplyScalar(1.5);
     set('gloves', '#f4f4f0');
-    const style = HAIR_STYLES[(look * 5 + 1) % HAIR_STYLES.length];
-    const hair = HAIR[(look * 3) % HAIR.length];
-    for (const h of ['hairShort', 'hairBig', 'hairBuzz']) { this.parts[h].visible = h === style; set(h, hair); }
+    for (let i = 0; i < HEADS; i++) {
+      this.parts[`skinHead${i}`].visible = this.parts[`eyes${i}`].visible = i === look.head;
+      this.parts[`scalp${i}`].visible = false;
+    }
+    // hair
+    const layers = [3, 6, 9][this.detail];
+    const id = `${look.head}-${look.style}-${layers}`;
+    this.hair.visible = look.style !== 'bald';
+    if (this.hair.visible) {
+      this.grown[id] = this.grown[id] || growHair(this.parts[`scalp${look.head}`].geometry, HAIR_SHAPES[look.style], this.headIndex, layers);
+      this.hair.geometry = this.grown[id];
+      this.hair.material.color.set(look.hair).multiplyScalar(1.5);
+    }
+    this.parts.armband.visible = !!who.captain;
+    if (who.captain) this.paintBand(kit);
     this.parts.sleeves.visible = this.parts.gloves.visible = isKeeper;
     this.parts.arms.visible = this.parts.hands.visible = !isKeeper;
-    this.root.scale.setScalar(isKeeper ? 1.04 : 0.97 + (look % 5) * 0.012);
+    this.root.scale.setScalar((isKeeper ? 1.03 : 0.96) + look.size * 0.012);
   }
 
-  paintShirt(kit, number) {
-    const c = this.canvas.getContext('2d');
-    c.fillStyle = kit.shirt; c.fillRect(0, 0, 1024, 512);
-    c.fillStyle = kit.trim;
-    for (const x0 of [0, 512]) {                       // front half, then back half
-      c.save(); c.beginPath(); c.rect(x0, 0, 512, 512); c.clip();
-      if (kit.pattern === 'stripes') for (let i = -3; i <= 3; i++) c.fillRect(x0 + 256 + i * 74 - 18, 0, 36, 512);
-      if (kit.pattern === 'hoops') for (let i = 0; i < 4; i++) c.fillRect(x0, 150 + i * 96, 512, 30);
-      if (kit.pattern === 'half') c.fillRect(x0 === 0 ? x0 : x0 + 256, 0, 256, 512);
-      if (kit.pattern === 'sash') { c.beginPath(); c.moveTo(x0 + 90, 60); c.lineTo(x0 + 175, 60); c.lineTo(x0 + 420, 512); c.lineTo(x0 + 320, 512); c.fill(); }
-      if (kit.pattern === 'plain') { c.fillRect(x0, 0, 512, 34); }
-      c.restore();
+  // Skin colour + eyebrows + beard + hair roots in one picture
+  paintFace(skin, hair, look) {
+    const N = 512; const c = this.faceCanvas.getContext('2d');
+    if (!this.small) { this.small = document.createElement('canvas'); this.small.width = this.small.height = N; }
+    const sx = this.small.getContext('2d'); const img = sx.createImageData(N, N); const o = img.data;
+    const f = art.face; const m = art.mask; const s = art.scalp;
+    const beard = { none: [0, 0], stubble: [0.42, 0], full: [0.93, 0], goatee: [0.1, 0.92] }[look.beard];
+    const roots = look.style === 'bald' ? 0.12 : 0.8; const brow = [hair[0] * 0.62, hair[1] * 0.6, hair[2] * 0.6];
+    for (let i = 0; i < o.length; i += 4) {
+      const b = Math.max((m[i] / 255) * beard[0], (m[i + 1] / 255) * beard[1]);
+      const e = Math.min(1, (m[i + 2] / 255) * 0.9); const r = (s[i] / 255) * roots;
+      const a = Math.max(b, e, r);
+      for (let k = 0; k < 3; k++) {
+        const base = skin[k] * f[i + k] / 204;
+        o[i + k] = base + (brow[k] - base) * a;
+      }
+      o[i + 3] = 255;
     }
-    const write = (x, y, size) => {
-      c.font = `900 ${size}px Impact, "Arial Black", Arial, sans-serif`;
-      c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineJoin = 'round';
-      const light = new THREE.Color(kit.shirt).getHSL({}).l > 0.55;
-      c.lineWidth = size * 0.16; c.strokeStyle = light ? '#ffffff' : '#10131c'; c.fillStyle = light ? '#10131c' : '#ffffff';
-      c.strokeText(number, x, y); c.fillText(number, x, y);
-    };
-    write(768, 225, 150);   // back
-    write(256, 200, 70);    // front
-    this.texture.needsUpdate = true;
+    sx.putImageData(img, 0, 0);
+    c.imageSmoothingEnabled = true; c.imageSmoothingQuality = 'high';
+    c.drawImage(this.small, 0, 0, 1024, 1024);
+    this.faceTexture.needsUpdate = true;
+  }
+
+  paintBand(kit) {
+    const c = this.bandCanvas.getContext('2d'); const red = new THREE.Color(kit.shirt).getHSL({}); const isRed = red.s > 0.4 && (red.h < 0.06 || red.h > 0.93);
+    c.fillStyle = isRed ? '#ffffff' : '#e3262f'; c.fillRect(0, 0, 256, 96);
+    c.fillStyle = isRed ? '#e3262f' : '#ffffff'; c.fillRect(0, 0, 256, 9); c.fillRect(0, 87, 256, 9);
+    c.font = '900 74px "Arial Black", Arial, sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText('C', 128, 52);
+    this.bandTexture.needsUpdate = true;
   }
 
   // Move all bones to the pose
@@ -373,13 +492,4 @@ export class Player {
     }
     return list;
   }
-}
-
-// Goalkeepers wear a different, bright colour
-function keeperKit(team) {
-  const hue = new THREE.Color(team.shirt).getHSL({}).h;
-  const choices = [['#c6e821', 0.2], ['#ff7a1a', 0.07], ['#8a4fff', 0.72], ['#18c5d9', 0.52]];
-  const gap = (h) => Math.min(Math.abs(h - hue), 1 - Math.abs(h - hue));
-  const best = [...choices].sort((a, b) => gap(b[1]) - gap(a[1]))[0][0];
-  return { shirt: best, trim: '#14171f', shorts: '#14171f', socks: best, pattern: 'plain' };
 }
